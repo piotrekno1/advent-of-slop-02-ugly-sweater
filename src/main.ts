@@ -34,6 +34,10 @@ app.innerHTML = `
         <strong id="want-name"></strong>
         <span class="hint" id="want-hint"></span>
       </section>
+      <section class="score">
+        <div class="score-main"><span>Score</span><strong id="score">0</strong></div>
+        <div class="combo" id="combo-box"><span class="mult" id="mult">×1</span><span id="combo">no streak</span></div>
+      </section>
       <section class="stats">
         <div><span>Stitches</span><strong id="s-count"></strong></div>
         <div><span>Row</span><strong id="s-row"></strong></div>
@@ -86,8 +90,42 @@ let started = false;
 let lastStitchAt = 0;
 let stitchTimes: number[] = [];
 let rowFlash = -Infinity;
+let rowFlashPerfect = false;
+let score = 0;
+let combo = 0;
+let bestCombo = 0;
+let perfectRows = 0;
+let rowWrong = 0;
 
-interface Saved { pos: number; knitted: string; mistakes: number; yarn: number; elapsed: number; muted: boolean }
+/** Floating text over the sweater, such as "+20" or "COMBO ×3!". */
+interface Popup { text: string; x: number; y: number; t0: number; color: string; size: number; big: boolean }
+let popups: Popup[] = [];
+/** Confetti for perfect rows, in canvas pixels. */
+interface Bit { x: number; y: number; vx: number; vy: number; color: string; t0: number }
+let bits: Bit[] = [];
+
+// Scoring: 10 a stitch, times the streak multiplier (one more for every 20 right stitches in a row, up to ×5), times
+// a tempo bonus (×1.5 while the music is jolly, ×2 while it is unbearably jolly). A row with no wrong stitches is
+// worth 100 plus 10 a stitch.
+const STREAK_STEP = 20;
+const MAX_MULT = 5;
+const BIG_LIFE = 1300;
+const multiplier = (): number => Math.min(MAX_MULT, 1 + Math.floor(combo / STREAK_STEP));
+const tempoBonus = (): number => (music.rate >= 1.05 ? 2 : music.rate >= 0.8 ? 1.5 : 1);
+
+interface Saved {
+  pos: number;
+  knitted: string;
+  mistakes: number;
+  yarn: number;
+  elapsed: number;
+  muted: boolean;
+  score?: number;
+  combo?: number;
+  bestCombo?: number;
+  perfectRows?: number;
+  rowWrong?: number;
+}
 
 function save(): void {
   const data: Saved = {
@@ -97,6 +135,11 @@ function save(): void {
     yarn,
     elapsed,
     muted: music.muted,
+    score,
+    combo,
+    bestCombo,
+    perfectRows,
+    rowWrong,
   };
   try {
     localStorage.setItem(SAVE_KEY, JSON.stringify(data));
@@ -117,6 +160,11 @@ function load(): void {
     yarn = Math.min(Math.max(0, data.yarn | 0), YARNS.length - 1);
     elapsed = Number(data.elapsed) || 0;
     music.muted = data.muted === true;
+    score = Number(data.score) || 0;
+    combo = Number(data.combo) || 0;
+    bestCombo = Number(data.bestCombo) || 0;
+    perfectRows = Number(data.perfectRows) || 0;
+    rowWrong = Number(data.rowWrong) || 0;
   } catch {
     // A broken save: start fresh.
   }
@@ -128,6 +176,13 @@ function reset(): void {
   mistakes = 0;
   elapsed = 0;
   stitchTimes = [];
+  score = 0;
+  combo = 0;
+  bestCombo = 0;
+  perfectRows = 0;
+  rowWrong = 0;
+  popups = [];
+  bits = [];
   save();
 }
 
@@ -142,20 +197,90 @@ function stitch(): void {
   const want = chartAt(idx % W, rowOf(idx));
   knitted[idx] = yarn;
   const wrong = yarn !== want;
-  if (wrong) mistakes++;
   pos++;
   const now = performance.now();
   lastStitchAt = now;
   stitchTimes.push(now);
-  music.click(wrong);
+  const [px, py] = stitchCenter(idx);
+  if (wrong) {
+    mistakes++;
+    rowWrong++;
+    if (combo >= STREAK_STEP) {
+      music.trombone();
+      popup(`STREAK LOST (${combo})`, px, py - cellSize, '#ff5a5a', 1.6);
+    } else {
+      music.click(true);
+      popup('oops', px, py, '#ff5a5a', 1);
+    }
+    combo = 0;
+  } else {
+    const before = multiplier();
+    combo++;
+    bestCombo = Math.max(bestCombo, combo);
+    const pts = Math.round(10 * multiplier() * tempoBonus());
+    score += pts;
+    music.click(false);
+    popup(`+${pts}`, px, py, multiplier() > 1 ? '#f2b705' : '#f4efe2', 0.9 + multiplier() * 0.12);
+    if (multiplier() > before) {
+      music.levelUp(multiplier());
+      popup(`COMBO ×${multiplier()}!`, px, py - cellSize * 1.6, '#f2b705', 1.9);
+    }
+  }
   const next = ORDER[pos];
   if (next === undefined || rowOf(next) !== rowOf(idx)) {
-    music.ding();
     rowFlash = now;
+    rowFlashPerfect = rowWrong === 0;
+    if (rowWrong === 0) {
+      const len = ORDER.filter((i) => rowOf(i) === rowOf(idx)).length;
+      const bonus = 100 + 10 * len;
+      score += bonus;
+      perfectRows++;
+      music.fanfare();
+      popup(`PERFECT ROW +${bonus}`, originX + (W * cellSize) / 2, py - cellSize * 2.4, '#7dff9b', 2.2);
+      confetti(rowOf(idx));
+    } else {
+      music.ding();
+    }
+    rowWrong = 0;
   }
   save();
   if (done()) finish();
   updatePanel();
+}
+
+function stitchCenter(i: number): [number, number] {
+  return [originX + ((i % W) + 0.5) * cellSize, originY + (rowOf(i) + 0.5) * cellSize];
+}
+
+/**
+ * Small popups ("+20") replace each other, so fast knitting shows one number, not a heap. Big ones (combos, perfect
+ * rows, lost streaks) stack upwards so they never sit on top of each other.
+ */
+function popup(text: string, x: number, y: number, color: string, size: number): void {
+  const big = size >= 1.5;
+  const now = performance.now();
+  if (big) {
+    const live = popups.filter((p) => p.big && now - p.t0 < BIG_LIFE).length;
+    y -= live * cellSize * 2.2;
+  } else {
+    popups = popups.filter((p) => p.big);
+  }
+  popups.push({ text, x, y, t0: now, color, size, big });
+}
+
+function confetti(row: number): void {
+  const now = performance.now();
+  const colors = YARNS.map((y) => y.hex);
+  for (let i = 0; i < 60; i++) {
+    bits.push({
+      x: originX + Math.random() * W * cellSize,
+      y: originY + (row + 0.5) * cellSize,
+      vx: (Math.random() - 0.5) * 0.25,
+      vy: -0.15 - Math.random() * 0.35,
+      color: colors[i % colors.length]!,
+      t0: now,
+    });
+  }
 }
 
 function setYarn(i: number): void {
@@ -269,6 +394,12 @@ function updatePanel(): void {
   const rowsDone = idx === undefined ? H : H - rowOf(idx);
   $('s-row').textContent = `${Math.min(rowsDone, H)} / ${H}`;
   $('s-wrong').textContent = String(mistakes);
+  $('score').textContent = score.toLocaleString('en-US');
+  const m = multiplier();
+  $('mult').textContent = `×${m}`;
+  $('combo').textContent =
+    combo === 0 ? 'no streak' : m < MAX_MULT ? `streak ${combo}, ×${m + 1} at ${m * STREAK_STEP}` : `streak ${combo}, max!`;
+  $('combo-box').dataset['mult'] = String(m);
   muteButton.textContent = music.muted ? 'Unmute (M)' : 'Mute (M)';
 }
 
@@ -319,12 +450,20 @@ function verdict(): string {
 
 function finish(): void {
   music.ding();
-  const accuracy = Math.round((100 * (TOTAL - mistakes)) / TOTAL);
+  const exact = (100 * (TOTAL - mistakes)) / TOTAL;
+  // Never round a wrong stitch up to 100%.
+  const accuracy = mistakes === 0 ? '100' : Math.min(99.9, Math.floor(exact * 10) / 10).toFixed(1);
   showOverlay(`
     <div class="card done">
       <h2>It is finished. It is hideous.</h2>
       <p class="verdict">${verdict()}</p>
-      <p>${TOTAL} stitches in ${fmtTime(elapsed)}, ${accuracy}% in the right yarn.</p>
+      <p class="final-score">${score.toLocaleString('en-US')} points</p>
+      <ul class="final-stats">
+        <li><strong>${accuracy}%</strong> right yarn</li>
+        <li><strong>${perfectRows}/${H}</strong> perfect rows</li>
+        <li><strong>${bestCombo}</strong> best streak</li>
+        <li><strong>${fmtTime(elapsed)}</strong> time</li>
+      </ul>
       <div class="card-buttons">
         <button type="button" class="big" id="download">Download sweater</button>
         <button type="button" id="again">Knit another</button>
@@ -483,15 +622,49 @@ function frame(now: number): void {
   const since = now - rowFlash;
   if (since < 500 && idx !== undefined) {
     const y = rowOf(idx) + 1;
-    ctx.fillStyle = `rgba(255,240,180,${0.5 * (1 - since / 500)})`;
+    ctx.fillStyle = rowFlashPerfect
+      ? `rgba(125,255,155,${0.6 * (1 - since / 500)})`
+      : `rgba(255,240,180,${0.35 * (1 - since / 500)})`;
     ctx.fillRect(originX, originY + y * s, W * s, s);
   }
+
+  // Confetti.
+  bits = bits.filter((b) => now - b.t0 < 1600);
+  for (const b of bits) {
+    const t = now - b.t0;
+    ctx.globalAlpha = 1 - t / 1600;
+    ctx.fillStyle = b.color;
+    ctx.fillRect(b.x + b.vx * t, b.y + b.vy * t + 0.0004 * t * t, 5, 8);
+  }
+  ctx.globalAlpha = 1;
+
+  // Popups float up and fade.
+  popups = popups.filter((p) => now - p.t0 < (p.big ? BIG_LIFE : 450));
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.lineJoin = 'round';
+  for (const p of popups) {
+    const t = (now - p.t0) / (p.big ? BIG_LIFE : 450);
+    const size = Math.round(Math.max(12, s * 0.9) * p.size * (t < 0.15 ? 0.6 + t * 2.7 : 1));
+    ctx.font = `700 ${size}px "Cooper Black", "Arial Rounded MT Bold", "Trebuchet MS", Georgia, serif`;
+    ctx.globalAlpha = t < 0.6 ? 1 : 1 - (t - 0.6) / 0.4;
+    const y = p.y - s * 0.6 - t * s * (p.big ? 1.5 : 1.2);
+    // Keep big text inside the canvas.
+    const half = ctx.measureText(p.text).width / 2 + 6;
+    const x = Math.min(Math.max(p.x, half), rect.width - half);
+    ctx.lineWidth = Math.max(3, size * 0.18);
+    ctx.strokeStyle = '#2a1206';
+    ctx.strokeText(p.text, x, y);
+    ctx.fillStyle = p.color;
+    ctx.fillText(p.text, x, y);
+  }
+  ctx.globalAlpha = 1;
 
   // Tempo meter.
   const r = music.rate;
   $('tempo-bar').style.width = `${Math.round(((r - 0.45) / 0.8) * 100)}%`;
   $('tempo-word').textContent =
-    !started ? 'waiting' : r < 0.55 ? 'sagging' : r < 0.8 ? 'dragging' : r < 1.05 ? 'jolly' : 'unbearably jolly';
+    !started ? 'waiting' : r < 0.55 ? 'sagging' : r < 0.8 ? 'dragging' : r < 1.05 ? 'jolly ×1.5' : 'unbearably jolly ×2';
   $('s-time').textContent = fmtTime(elapsed);
 
   requestAnimationFrame(frame);
@@ -514,7 +687,7 @@ function download(): void {
   g.fillStyle = '#f4efe2';
   g.font = '700 22px "Cooper Black", "Arial Rounded MT Bold", Georgia, serif';
   g.textAlign = 'center';
-  g.fillText(`Hand-knitted, ${TOTAL} stitches, ${mistakes} in the wrong yarn. ${verdict()}`, out.width / 2, out.height - 32);
+  g.fillText(`${score.toLocaleString('en-US')} points, ${mistakes} wrong stitches. ${verdict()}`, out.width / 2, out.height - 32);
   out.toBlob((blob) => {
     if (blob === null) return;
     const a = document.createElement('a');

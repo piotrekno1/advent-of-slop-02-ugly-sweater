@@ -465,3 +465,88 @@ kbd {
   background: #fff;
   border-color: #0004;
 }
+
+.score {
+  display: flex;
+  align-items: stretch;
+  gap: 0.4rem;
+}
+
+.score-main {
+  flex: 1;
+  padding: 0.45rem 0.7rem;
+  border-radius: 10px;
+  background: rgba(0, 0, 0, 0.28);
+}
+
+.score-main span {
+  display: block;
+  font-size: 0.75rem;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  opacity: 0.75;
+}
+
+.score-main strong {
+  font-family: var(--chunky);
+  font-weight: 400;
+  font-size: 1.7rem;
+  line-height: 1.1;
+  color: var(--gold);
+  font-variant-numeric: tabular-nums;
+}
+
+.combo {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  width: 7.5rem;
+  padding: 0.3rem;
+  border-radius: 10px;
+  background: rgba(0, 0, 0, 0.28);
+  text-align: center;
+  font-size: 0.72rem;
+  line-height: 1.2;
+}
+
+.combo .mult {
+  font-family: var(--chunky);
+  font-size: 1.5rem;
+  line-height: 1;
+  color: var(--snow);
+}
+
+.combo[data-mult='2'] .mult { color: #ffe27a; }
+.combo[data-mult='3'] .mult { color: var(--gold); }
+.combo[data-mult='4'] .mult { color: #ff9a3c; }
+.combo[data-mult='5'] .mult { color: #ff4d6d; animation: wobble 0.4s ease-in-out infinite alternate; }
+.combo[data-mult='5'] { background: rgba(209, 22, 47, 0.5); }
+
+@keyframes wobble {
+  from { transform: rotate(-6deg) scale(1.05); }
+  to { transform: rotate(6deg) scale(1.15); }
+}
+
+.card .final-score {
+  margin: 0 0 0.6rem;
+  font-family: var(--chunky);
+  font-size: 2.2rem;
+  line-height: 1;
+  color: var(--red);
+}
+
+.final-stats {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 0.3rem 1rem;
+  margin: 0 0 1rem;
+  padding: 0;
+  list-style: none;
+  font-size: 0.9rem;
+}
+
+.final-stats strong {
+  display: block;
+  font-size: 1.15rem;
+}

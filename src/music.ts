@@ -227,6 +227,43 @@ export class Music {
     o.stop(t + 0.25);
   }
 
+  /** One short note, for the sound effects below. */
+  private blip(type: OscillatorType, f: number, at: number, len: number, vol: number, slideTo?: number): void {
+    const ctx = this.ctx;
+    if (ctx === null) return;
+    const t = ctx.currentTime + at;
+    const o = ctx.createOscillator();
+    const g = ctx.createGain();
+    o.type = type;
+    o.frequency.setValueAtTime(f, t);
+    if (slideTo !== undefined) o.frequency.linearRampToValueAtTime(slideTo, t + len);
+    g.gain.setValueAtTime(0, t);
+    g.gain.linearRampToValueAtTime(vol, t + 0.01);
+    g.gain.setTargetAtTime(0, t + len * 0.8, 0.04);
+    o.connect(g).connect(this.master!);
+    o.start(t);
+    o.stop(t + len + 0.3);
+  }
+
+  /** Wah, wah, wah, wahhhh: a streak was lost. */
+  trombone(): void {
+    const notes = [62, 61, 60];
+    notes.forEach((m, i) => this.blip('sawtooth', freq(m - 12), i * 0.28, 0.24, 0.16));
+    this.blip('sawtooth', freq(59 - 12), 0.84, 0.9, 0.16, freq(57 - 12));
+  }
+
+  /** A rising arpeggio when the multiplier goes up: higher for each level. */
+  levelUp(mult: number): void {
+    const base = 72 + (mult - 2) * 2;
+    [0, 4, 7, 12].forEach((iv, i) => this.blip('square', freq(base + iv), i * 0.06, 0.12, 0.06));
+  }
+
+  /** Ta-da for a perfect row. */
+  fanfare(): void {
+    [[72, 0], [76, 0.08], [79, 0.16], [84, 0.24]].forEach(([m, at]) => this.blip('triangle', freq(m!), at!, 0.18, 0.1));
+    this.blip('triangle', freq(88), 0.34, 0.5, 0.1);
+  }
+
   /** A little fanfare when a row is done. */
   ding(): void {
     const ctx = this.ctx;
