@@ -3,7 +3,7 @@
 // Bells plays the whole time, as fast as you knit.
 
 import './style.css';
-import { H, W, YARNS, chartAt, inSweater, knittingOrder } from './pattern';
+import { H, MAX_SEED, W, inSweater, knittingOrder, makeSweater, randomSeed } from './pattern';
 import { Music } from './music';
 
 const app = document.querySelector<HTMLElement>('#app');
@@ -12,6 +12,12 @@ if (app === null) throw new Error('Missing #app in index.html');
 const ORDER = knittingOrder();
 const TOTAL = ORDER.length;
 const SAVE_KEY = 'ugly-sweater-v1';
+const YARN_COUNT = 5;
+
+/** The sweater being knitted: its number, yarns and chart. */
+let sweater = makeSweater(1);
+const wantAt = (i: number): number => sweater.chart[i]!;
+const yarnOf = (i: number) => sweater.yarns[i]!;
 
 app.innerHTML = `
   <header class="top">
@@ -24,6 +30,10 @@ app.innerHTML = `
       <div class="overlay" id="overlay"></div>
     </div>
     <aside class="panel">
+      <section class="pattern">
+        <span class="label" id="sweater-no"></span>
+        <strong id="sweater-title"></strong>
+      </section>
       <section>
         <h2>Yarn basket</h2>
         <div class="yarns" id="yarns"></div>
@@ -60,6 +70,7 @@ app.innerHTML = `
       <div class="buttons">
         <button type="button" id="mute"></button>
         <button type="button" id="restart">Start over</button>
+        <button type="button" id="new-sweater">New sweater</button>
       </div>
     </aside>
   </div>
@@ -120,6 +131,7 @@ interface Saved {
   yarn: number;
   elapsed: number;
   muted: boolean;
+  seed?: number;
   score?: number;
   combo?: number;
   bestCombo?: number;
@@ -135,6 +147,7 @@ function save(): void {
     yarn,
     elapsed,
     muted: music.muted,
+    seed: sweater.seed,
     score,
     combo,
     bestCombo,
@@ -157,7 +170,8 @@ function load(): void {
     knitted = Int8Array.from(data.knitted, (c) => (c === '.' ? -1 : Number(c)));
     pos = Math.min(Math.max(0, data.pos | 0), TOTAL);
     mistakes = data.mistakes | 0;
-    yarn = Math.min(Math.max(0, data.yarn | 0), YARNS.length - 1);
+    yarn = Math.min(Math.max(0, data.yarn | 0), YARN_COUNT - 1);
+    setSweater(validSeed(data.seed) ?? 1);
     elapsed = Number(data.elapsed) || 0;
     music.muted = data.muted === true;
     score = Number(data.score) || 0;
@@ -194,7 +208,7 @@ const rowOf = (i: number): number => Math.floor(i / W);
 function stitch(): void {
   if (!started || done()) return;
   const idx = ORDER[pos]!;
-  const want = chartAt(idx % W, rowOf(idx));
+  const want = wantAt(idx);
   knitted[idx] = yarn;
   const wrong = yarn !== want;
   pos++;
@@ -270,7 +284,7 @@ function popup(text: string, x: number, y: number, color: string, size: number):
 
 function confetti(row: number): void {
   const now = performance.now();
-  const colors = YARNS.map((y) => y.hex);
+  const colors = sweater.yarns.map((y) => y.hex);
   for (let i = 0; i < 60; i++) {
     bits.push({
       x: originX + Math.random() * W * cellSize,
@@ -284,7 +298,7 @@ function confetti(row: number): void {
 }
 
 function setYarn(i: number): void {
-  if (i < 0 || i >= YARNS.length) return;
+  if (i < 0 || i >= YARN_COUNT) return;
   yarn = i;
   save();
   updatePanel();
@@ -327,7 +341,7 @@ const RIGHT = new Set(['ArrowRight', 'd', 'D', 'j', 'J']);
 let lastSide = '';
 window.addEventListener('keydown', (e) => {
   if (e.metaKey || e.ctrlKey || e.altKey) return;
-  if (e.key >= '1' && e.key <= String(YARNS.length)) {
+  if (e.key >= '1' && e.key <= String(YARN_COUNT)) {
     setYarn(Number(e.key) - 1);
     return;
   }
@@ -346,17 +360,43 @@ window.addEventListener('keydown', (e) => {
 // ---- Panel ---------------------------------------------------------------------------------------------------------
 
 const yarnBox = $('yarns');
-const yarnButtons = YARNS.map((y, i) => {
+const yarnButtons = Array.from({ length: YARN_COUNT }, (_, i) => {
   const b = document.createElement('button');
   b.type = 'button';
   b.className = 'yarn';
-  b.style.setProperty('--c', y.hex);
-  b.style.setProperty('--d', y.dark);
-  b.innerHTML = `<span class="ball"></span><span class="name">${y.name}</span><kbd>${i + 1}</kbd>`;
+  b.innerHTML = `<span class="ball"></span><span class="name"></span><kbd>${i + 1}</kbd>`;
   b.addEventListener('click', () => setYarn(i));
   yarnBox.append(b);
   return b;
 });
+
+function validSeed(v: unknown): number | null {
+  const n = Number(v);
+  return Number.isInteger(n) && n >= 1 && n <= MAX_SEED ? n : null;
+}
+
+/** Switches to sweater #seed: its yarns, its chart, and the address bar, so the link shares this sweater. */
+function setSweater(seed: number): void {
+  sweater = makeSweater(seed);
+  yarnButtons.forEach((b, i) => {
+    const y = yarnOf(i);
+    b.style.setProperty('--c', y.hex);
+    b.style.setProperty('--d', y.dark);
+    b.querySelector('.name')!.textContent = y.name;
+  });
+  $('sweater-no').textContent = `Sweater #${seed}`;
+  $('sweater-title').textContent = sweater.title;
+  const url = new URL(location.href);
+  url.searchParams.set('sweater', String(seed));
+  history.replaceState(null, '', url);
+}
+
+function shareLink(): string {
+  const url = new URL(location.href);
+  url.search = `?sweater=${sweater.seed}`;
+  url.hash = '';
+  return url.href;
+}
 
 const muteButton = $<HTMLButtonElement>('mute');
 function toggleMute(): void {
@@ -366,6 +406,7 @@ function toggleMute(): void {
 }
 muteButton.addEventListener('click', toggleMute);
 $('restart').addEventListener('click', () => begin(true));
+$('new-sweater').addEventListener('click', () => begin(true, randomSeed(sweater.seed)));
 
 function fmtTime(ms: number): string {
   const s = Math.floor(ms / 1000);
@@ -382,13 +423,13 @@ function updatePanel(): void {
     $('want-hint').textContent = '';
     wants.classList.remove('wrong');
   } else {
-    const want = chartAt(idx % W, rowOf(idx));
-    const y = YARNS[want]!;
+    const want = wantAt(idx);
+    const y = yarnOf(want);
     $('want-swatch').style.background = y.hex;
     $('want-name').textContent = y.name;
     const wrong = want !== yarn;
     wants.classList.toggle('wrong', wrong);
-    $('want-hint').textContent = wrong ? `You are holding ${YARNS[yarn]!.name}. Press ${want + 1}.` : 'Right yarn. Wiggle.';
+    $('want-hint').textContent = wrong ? `You are holding ${yarnOf(yarn).name}. Press ${want + 1}.` : 'Right yarn. Wiggle.';
   }
   $('s-count').textContent = `${pos} / ${TOTAL}`;
   const rowsDone = idx === undefined ? H : H - rowOf(idx);
@@ -410,7 +451,9 @@ function showOverlay(html: string | null): void {
   overlay.innerHTML = html ?? '';
 }
 
-function begin(fresh: boolean): void {
+/** Starts knitting: the saved sweater, or a fresh one (another sweater, if a seed is given). */
+function begin(fresh: boolean, seed?: number): void {
+  if (seed !== undefined) setSweater(seed);
   if (fresh) reset();
   started = true;
   music.start();
@@ -424,6 +467,7 @@ function showStart(): void {
   showOverlay(`
     <div class="card">
       <h2>${resume ? 'Your sweater missed you' : 'Pick up the needles'}</h2>
+      <p class="card-sweater">Sweater #${sweater.seed}: ${sweater.title}</p>
       <p>${
         resume
           ? `${pos} of ${TOTAL} stitches done, ${mistakes} in the wrong yarn.`
@@ -456,6 +500,7 @@ function finish(): void {
   showOverlay(`
     <div class="card done">
       <h2>It is finished. It is hideous.</h2>
+      <p class="card-sweater">Sweater #${sweater.seed}: ${sweater.title}</p>
       <p class="verdict">${verdict()}</p>
       <p class="final-score">${score.toLocaleString('en-US')} points</p>
       <ul class="final-stats">
@@ -466,12 +511,20 @@ function finish(): void {
       </ul>
       <div class="card-buttons">
         <button type="button" class="big" id="download">Download sweater</button>
-        <button type="button" id="again">Knit another</button>
+        <button type="button" id="again">Knit a new sweater</button>
+        <button type="button" id="share">Copy link to this pattern</button>
         <button type="button" id="admire">Just admire it</button>
       </div>
     </div>`);
   $('download').addEventListener('click', download);
-  $('again').addEventListener('click', () => begin(true));
+  $('again').addEventListener('click', () => begin(true, randomSeed(sweater.seed)));
+  $('share').addEventListener('click', () => {
+    const b = $('share');
+    navigator.clipboard.writeText(shareLink()).then(
+      () => (b.textContent = 'Copied! Send it to a rival.'),
+      () => (b.textContent = shareLink()),
+    );
+  });
   $('admire').addEventListener('click', () => showOverlay(null));
 }
 
@@ -506,7 +559,7 @@ function drawStitch(g: CanvasRenderingContext2D, i: number, color: number, ox: n
   const y = rowOf(i);
   const cx = ox + (x + 0.5) * s + jitter(i) * s * 0.06;
   const cy = oy + (y + 0.5) * s + jitter(i + 7) * s * 0.06;
-  const yarnColor = YARNS[color]!;
+  const yarnColor = yarnOf(color);
   g.fillStyle = yarnColor.hex;
   g.strokeStyle = yarnColor.dark;
   g.lineWidth = Math.max(1, s * 0.07);
@@ -534,7 +587,7 @@ function drawSweater(g: CanvasRenderingContext2D, ox: number, oy: number, s: num
       for (let x = 0; x < W; x++) {
         const i = y * W + x;
         if (!inSweater(x, y) || knitted[i]! >= 0) continue;
-        g.fillStyle = YARNS[chartAt(x, y)]!.hex;
+        g.fillStyle = yarnOf(wantAt(i)).hex;
         g.globalAlpha = 0.28;
         g.fillRect(ox + x * s + 1, oy + y * s + 1, s - 2, s - 2);
         g.globalAlpha = 0.5;
@@ -593,7 +646,7 @@ function frame(now: number): void {
     const cx = originX + (x + 0.5) * s;
     const cy = originY + (y + 0.5) * s;
     // The yarn, trailing off to the basket.
-    ctx.strokeStyle = YARNS[yarn]!.hex;
+    ctx.strokeStyle = yarnOf(yarn).hex;
     ctx.lineWidth = Math.max(2, s * 0.18);
     ctx.lineCap = 'round';
     ctx.beginPath();
@@ -602,12 +655,12 @@ function frame(now: number): void {
     ctx.stroke();
     // The current stitch.
     // The current stitch: ringed in the yarn it wants, flashing red if you hold the wrong one.
-    const want = chartAt(x, y);
+    const want = wantAt(idx);
     const pulse = 0.5 + 0.5 * Math.sin(now / 160);
     ctx.lineWidth = Math.max(2, s * 0.14);
     ctx.strokeStyle = want === yarn ? '#fff' : pulse > 0.5 ? '#ff2a2a' : '#fff';
     ctx.strokeRect(originX + x * s - 2, originY + y * s - 2, s + 4, s + 4);
-    ctx.fillStyle = YARNS[want]!.hex;
+    ctx.fillStyle = yarnOf(want).hex;
     ctx.globalAlpha = 0.6 + pulse * 0.4;
     ctx.fillRect(originX + x * s + 1, originY + y * s + 1, s - 2, s - 2);
     ctx.globalAlpha = 1;
@@ -687,12 +740,12 @@ function download(): void {
   g.fillStyle = '#f4efe2';
   g.font = '700 22px "Cooper Black", "Arial Rounded MT Bold", Georgia, serif';
   g.textAlign = 'center';
-  g.fillText(`${score.toLocaleString('en-US')} points, ${mistakes} wrong stitches. ${verdict()}`, out.width / 2, out.height - 32);
+  g.fillText(`Sweater #${sweater.seed}: ${score.toLocaleString('en-US')} points. ${verdict()}`, out.width / 2, out.height - 32);
   out.toBlob((blob) => {
     if (blob === null) return;
     const a = document.createElement('a');
     a.href = URL.createObjectURL(blob);
-    a.download = 'my-ugly-sweater.png';
+    a.download = `ugly-sweater-${sweater.seed}.png`;
     a.click();
     setTimeout(() => URL.revokeObjectURL(a.href), 1000);
   });
@@ -704,10 +757,36 @@ document.addEventListener('visibilitychange', () => {
   if (document.visibilityState === 'hidden') save();
 });
 
+// Read the link first: loading the saved sweater rewrites the address bar.
+const linked = validSeed(new URLSearchParams(location.search).get('sweater'));
 load();
+setSweater(sweater.seed);
 resize();
 updatePanel();
-if (done()) {
+const fromLink = linked !== null && linked !== sweater.seed;
+if (fromLink && pos > 0 && !done()) {
+  // Someone sent a sweater, but there is one on the needles already.
+  const mine = sweater.seed;
+  const theirs = makeSweater(linked);
+  showOverlay(`
+    <div class="card">
+      <h2>Someone sent you a sweater</h2>
+      <p class="card-sweater">Sweater #${linked}: ${theirs.title}</p>
+      <p>You are ${pos} stitches into Sweater #${mine}. Starting this one puts yours down for good.</p>
+      <div class="card-buttons">
+        <button type="button" class="big" id="go-theirs">Knit #${linked} ♪</button>
+        <button type="button" id="go-mine">Back to my #${mine}</button>
+      </div>
+    </div>`);
+  setSweater(mine);
+  $('go-theirs').addEventListener('click', () => begin(true, linked));
+  $('go-mine').addEventListener('click', () => begin(false));
+} else if (fromLink) {
+  setSweater(linked);
+  reset();
+  updatePanel();
+  showStart();
+} else if (done()) {
   started = true;
   finish();
 } else {
