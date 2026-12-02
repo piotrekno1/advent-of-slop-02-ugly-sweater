@@ -1,4 +1,543 @@
-// The page starts here. This line only shows that it is published.
+// Knit your own ugly sweater, one stitch at a time: wiggle the mouse or trackpad over the sweater, swipe on a touch
+// screen, or alternate the left and right keys. Each wiggle is one stitch, in whatever yarn you are holding. Jingle
+// Bells plays the whole time, as fast as you knit.
+
+import './style.css';
+import { H, W, YARNS, chartAt, inSweater, knittingOrder } from './pattern';
+import { Music } from './music';
+
 const app = document.querySelector<HTMLElement>('#app');
 if (app === null) throw new Error('Missing #app in index.html');
-app.textContent = 'Nothing here yet.';
+
+const ORDER = knittingOrder();
+const TOTAL = ORDER.length;
+const SAVE_KEY = 'ugly-sweater-v1';
+
+app.innerHTML = `
+  <header class="top">
+    <h1>Knit your own ugly sweater</h1>
+    <p>${TOTAL} stitches. One wiggle each. The carol does not stop until you do.</p>
+  </header>
+  <div class="stage">
+    <div class="knit-area" id="knit">
+      <canvas id="canvas" aria-label="The sweater being knitted"></canvas>
+      <div class="overlay" id="overlay"></div>
+    </div>
+    <aside class="panel">
+      <section>
+        <h2>Yarn basket</h2>
+        <div class="yarns" id="yarns"></div>
+      </section>
+      <section class="wants" id="wants">
+        <span class="label">Next stitch wants</span>
+        <span class="swatch" id="want-swatch"></span>
+        <strong id="want-name"></strong>
+        <span class="hint" id="want-hint"></span>
+      </section>
+      <section class="stats">
+        <div><span>Stitches</span><strong id="s-count"></strong></div>
+        <div><span>Row</span><strong id="s-row"></strong></div>
+        <div><span>Wrong yarn</span><strong id="s-wrong"></strong></div>
+        <div><span>Time</span><strong id="s-time"></strong></div>
+      </section>
+      <section class="tempo">
+        <div class="tempo-head"><span>Jingle Bells is</span><strong id="tempo-word"></strong></div>
+        <div class="meter"><div id="tempo-bar"></div></div>
+      </section>
+      <section class="how">
+        <h2>How to knit</h2>
+        <ul>
+          <li><b>Mouse / trackpad:</b> wiggle left and right over the sweater</li>
+          <li><b>Keyboard:</b> alternate <kbd>←</kbd> <kbd>→</kbd> (or <kbd>A</kbd> <kbd>D</kbd>)</li>
+          <li><b>Touch:</b> swipe back and forth on the sweater</li>
+          <li><b>Change yarn:</b> <kbd>1</kbd>–<kbd>5</kbd> or tap a ball</li>
+        </ul>
+      </section>
+      <div class="buttons">
+        <button type="button" id="mute"></button>
+        <button type="button" id="restart">Start over</button>
+      </div>
+    </aside>
+  </div>
+`;
+
+const $ = <T extends HTMLElement>(id: string): T => {
+  const el = document.getElementById(id);
+  if (el === null) throw new Error(`Missing #${id}`);
+  return el as T;
+};
+
+const canvas = $<HTMLCanvasElement>('canvas');
+const ctx2d = canvas.getContext('2d');
+if (ctx2d === null) throw new Error('No 2D canvas');
+const ctx: CanvasRenderingContext2D = ctx2d;
+const knitArea = $('knit');
+const overlay = $('overlay');
+const music = new Music();
+
+// ---- State ---------------------------------------------------------------------------------------------------------
+
+let knitted = new Int8Array(W * H).fill(-1);
+let pos = 0;
+let mistakes = 0;
+let yarn = 1;
+let elapsed = 0;
+let started = false;
+let lastStitchAt = 0;
+let stitchTimes: number[] = [];
+let rowFlash = -Infinity;
+
+interface Saved { pos: number; knitted: string; mistakes: number; yarn: number; elapsed: number; muted: boolean }
+
+function save(): void {
+  const data: Saved = {
+    pos,
+    knitted: Array.from(knitted, (v) => (v < 0 ? '.' : String(v))).join(''),
+    mistakes,
+    yarn,
+    elapsed,
+    muted: music.muted,
+  };
+  try {
+    localStorage.setItem(SAVE_KEY, JSON.stringify(data));
+  } catch {
+    // Private mode: no saving, knit in one go.
+  }
+}
+
+function load(): void {
+  try {
+    const raw = localStorage.getItem(SAVE_KEY);
+    if (raw === null) return;
+    const data = JSON.parse(raw) as Saved;
+    if (typeof data.knitted !== 'string' || data.knitted.length !== W * H) return;
+    knitted = Int8Array.from(data.knitted, (c) => (c === '.' ? -1 : Number(c)));
+    pos = Math.min(Math.max(0, data.pos | 0), TOTAL);
+    mistakes = data.mistakes | 0;
+    yarn = Math.min(Math.max(0, data.yarn | 0), YARNS.length - 1);
+    elapsed = Number(data.elapsed) || 0;
+    music.muted = data.muted === true;
+  } catch {
+    // A broken save: start fresh.
+  }
+}
+
+function reset(): void {
+  knitted = new Int8Array(W * H).fill(-1);
+  pos = 0;
+  mistakes = 0;
+  elapsed = 0;
+  stitchTimes = [];
+  save();
+}
+
+const done = (): boolean => pos >= TOTAL;
+const rowOf = (i: number): number => Math.floor(i / W);
+
+// ---- Knitting ------------------------------------------------------------------------------------------------------
+
+function stitch(): void {
+  if (!started || done()) return;
+  const idx = ORDER[pos]!;
+  const want = chartAt(idx % W, rowOf(idx));
+  knitted[idx] = yarn;
+  const wrong = yarn !== want;
+  if (wrong) mistakes++;
+  pos++;
+  const now = performance.now();
+  lastStitchAt = now;
+  stitchTimes.push(now);
+  music.click(wrong);
+  const next = ORDER[pos];
+  if (next === undefined || rowOf(next) !== rowOf(idx)) {
+    music.ding();
+    rowFlash = now;
+  }
+  save();
+  if (done()) finish();
+  updatePanel();
+}
+
+function setYarn(i: number): void {
+  if (i < 0 || i >= YARNS.length) return;
+  yarn = i;
+  save();
+  updatePanel();
+}
+
+// Mouse, trackpad and touch: every change of direction after enough travel is one stitch.
+let lastX: number | null = null;
+let dir = 0;
+let travel = 0;
+knitArea.addEventListener('pointermove', (e) => {
+  const x = e.clientX;
+  if (lastX === null) {
+    lastX = x;
+    return;
+  }
+  const dx = x - lastX;
+  lastX = x;
+  if (dx === 0) return;
+  const d = Math.sign(dx);
+  const need = Math.max(10, cellSize * 0.7);
+  if (d !== dir) {
+    if (travel >= need) stitch();
+    dir = d;
+    travel = 0;
+  }
+  travel += Math.abs(dx);
+});
+knitArea.addEventListener('pointerleave', () => {
+  lastX = null;
+  dir = 0;
+  travel = 0;
+});
+knitArea.addEventListener('pointerdown', (e) => {
+  lastX = e.clientX;
+});
+
+// Keyboard: alternate a left key and a right key.
+const LEFT = new Set(['ArrowLeft', 'a', 'A', 'f', 'F']);
+const RIGHT = new Set(['ArrowRight', 'd', 'D', 'j', 'J']);
+let lastSide = '';
+window.addEventListener('keydown', (e) => {
+  if (e.metaKey || e.ctrlKey || e.altKey) return;
+  if (e.key >= '1' && e.key <= String(YARNS.length)) {
+    setYarn(Number(e.key) - 1);
+    return;
+  }
+  if (e.key === 'm' || e.key === 'M') {
+    toggleMute();
+    return;
+  }
+  const side = LEFT.has(e.key) ? 'L' : RIGHT.has(e.key) ? 'R' : '';
+  if (side === '') return;
+  e.preventDefault();
+  if (e.repeat) return;
+  if (side !== lastSide) stitch();
+  lastSide = side;
+});
+
+// ---- Panel ---------------------------------------------------------------------------------------------------------
+
+const yarnBox = $('yarns');
+const yarnButtons = YARNS.map((y, i) => {
+  const b = document.createElement('button');
+  b.type = 'button';
+  b.className = 'yarn';
+  b.style.setProperty('--c', y.hex);
+  b.style.setProperty('--d', y.dark);
+  b.innerHTML = `<span class="ball"></span><span class="name">${y.name}</span><kbd>${i + 1}</kbd>`;
+  b.addEventListener('click', () => setYarn(i));
+  yarnBox.append(b);
+  return b;
+});
+
+const muteButton = $<HTMLButtonElement>('mute');
+function toggleMute(): void {
+  music.setMuted(!music.muted);
+  save();
+  updatePanel();
+}
+muteButton.addEventListener('click', toggleMute);
+$('restart').addEventListener('click', () => begin(true));
+
+function fmtTime(ms: number): string {
+  const s = Math.floor(ms / 1000);
+  return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`;
+}
+
+function updatePanel(): void {
+  yarnButtons.forEach((b, i) => b.classList.toggle('active', i === yarn));
+  const idx = ORDER[pos];
+  const wants = $('wants');
+  if (idx === undefined) {
+    $('want-swatch').style.background = 'transparent';
+    $('want-name').textContent = 'nothing. You are free.';
+    $('want-hint').textContent = '';
+    wants.classList.remove('wrong');
+  } else {
+    const want = chartAt(idx % W, rowOf(idx));
+    const y = YARNS[want]!;
+    $('want-swatch').style.background = y.hex;
+    $('want-name').textContent = y.name;
+    const wrong = want !== yarn;
+    wants.classList.toggle('wrong', wrong);
+    $('want-hint').textContent = wrong ? `You are holding ${YARNS[yarn]!.name}. Press ${want + 1}.` : 'Right yarn. Wiggle.';
+  }
+  $('s-count').textContent = `${pos} / ${TOTAL}`;
+  const rowsDone = idx === undefined ? H : H - rowOf(idx);
+  $('s-row').textContent = `${Math.min(rowsDone, H)} / ${H}`;
+  $('s-wrong').textContent = String(mistakes);
+  muteButton.textContent = music.muted ? 'Unmute (M)' : 'Mute (M)';
+}
+
+// ---- Overlays ------------------------------------------------------------------------------------------------------
+
+function showOverlay(html: string | null): void {
+  overlay.hidden = html === null;
+  overlay.innerHTML = html ?? '';
+}
+
+function begin(fresh: boolean): void {
+  if (fresh) reset();
+  started = true;
+  music.start();
+  music.setMuted(music.muted);
+  showOverlay(null);
+  updatePanel();
+}
+
+function showStart(): void {
+  const resume = pos > 0 && !done();
+  showOverlay(`
+    <div class="card">
+      <h2>${resume ? 'Your sweater missed you' : 'Pick up the needles'}</h2>
+      <p>${
+        resume
+          ? `${pos} of ${TOTAL} stitches done, ${mistakes} in the wrong yarn.`
+          : 'Follow the chart: the faint squares show which yarn each stitch wants. Wiggle to knit. Slow down and the music sags.'
+      }</p>
+      <p class="controls">Wiggle the mouse or trackpad over the sweater, swipe on touch, or alternate <kbd>←</kbd> <kbd>→</kbd>. Change yarn with <kbd>1</kbd>–<kbd>5</kbd>.</p>
+      <div class="card-buttons">
+        <button type="button" class="big" id="go">${resume ? 'Keep knitting' : 'Start knitting ♪'}</button>
+        ${resume ? '<button type="button" id="fresh">Start over</button>' : ''}
+      </div>
+    </div>`);
+  $('go').addEventListener('click', () => begin(false));
+  if (resume) $('fresh').addEventListener('click', () => begin(true));
+}
+
+function verdict(): string {
+  const r = mistakes / TOTAL;
+  if (mistakes === 0) return 'Flawless. Somehow still ugly.';
+  if (r < 0.02) return 'Grandma would wear it to church.';
+  if (r < 0.08) return 'Festive. Questionable. Perfect.';
+  if (r < 0.25) return 'A crime against Christmas.';
+  return 'Abstract art. The reindeer have left.';
+}
+
+function finish(): void {
+  music.ding();
+  const accuracy = Math.round((100 * (TOTAL - mistakes)) / TOTAL);
+  showOverlay(`
+    <div class="card done">
+      <h2>It is finished. It is hideous.</h2>
+      <p class="verdict">${verdict()}</p>
+      <p>${TOTAL} stitches in ${fmtTime(elapsed)}, ${accuracy}% in the right yarn.</p>
+      <div class="card-buttons">
+        <button type="button" class="big" id="download">Download sweater</button>
+        <button type="button" id="again">Knit another</button>
+        <button type="button" id="admire">Just admire it</button>
+      </div>
+    </div>`);
+  $('download').addEventListener('click', download);
+  $('again').addEventListener('click', () => begin(true));
+  $('admire').addEventListener('click', () => showOverlay(null));
+}
+
+// ---- Drawing -------------------------------------------------------------------------------------------------------
+
+let cellSize = 16;
+let originX = 0;
+let originY = 0;
+
+function resize(): void {
+  const rect = knitArea.getBoundingClientRect();
+  const dpr = window.devicePixelRatio || 1;
+  canvas.width = Math.round(rect.width * dpr);
+  canvas.height = Math.round(rect.height * dpr);
+  canvas.style.width = `${rect.width}px`;
+  canvas.style.height = `${rect.height}px`;
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  cellSize = Math.max(4, Math.floor(Math.min((rect.width - 24) / W, (rect.height - 24) / H)));
+  originX = Math.round((rect.width - cellSize * W) / 2);
+  originY = Math.round((rect.height - cellSize * H) / 2);
+}
+new ResizeObserver(resize).observe(knitArea);
+
+/** A small fixed wobble per stitch, so it looks hand-made. */
+function jitter(i: number): number {
+  const s = Math.sin(i * 127.1) * 43758.5453;
+  return s - Math.floor(s) - 0.5;
+}
+
+function drawStitch(g: CanvasRenderingContext2D, i: number, color: number, ox: number, oy: number, s: number): void {
+  const x = i % W;
+  const y = rowOf(i);
+  const cx = ox + (x + 0.5) * s + jitter(i) * s * 0.06;
+  const cy = oy + (y + 0.5) * s + jitter(i + 7) * s * 0.06;
+  const yarnColor = YARNS[color]!;
+  g.fillStyle = yarnColor.hex;
+  g.strokeStyle = yarnColor.dark;
+  g.lineWidth = Math.max(1, s * 0.07);
+  for (const side of [-1, 1]) {
+    g.beginPath();
+    g.ellipse(cx + side * s * 0.21, cy + s * 0.02, s * 0.25, s * 0.56, side * 0.5, 0, Math.PI * 2);
+    g.fill();
+    g.stroke();
+  }
+  // A highlight on each leg.
+  g.strokeStyle = 'rgba(255,255,255,0.22)';
+  g.lineWidth = Math.max(1, s * 0.06);
+  for (const side of [-1, 1]) {
+    g.beginPath();
+    g.moveTo(cx + side * s * 0.36, cy - s * 0.32);
+    g.lineTo(cx + side * s * 0.14, cy + s * 0.18);
+    g.stroke();
+  }
+}
+
+function drawSweater(g: CanvasRenderingContext2D, ox: number, oy: number, s: number, ghosts: boolean): void {
+  // Ghost chart first, then stitches from the top row down, so lower rows overlap the ones above like real knitting.
+  if (ghosts) {
+    for (let y = 0; y < H; y++) {
+      for (let x = 0; x < W; x++) {
+        const i = y * W + x;
+        if (!inSweater(x, y) || knitted[i]! >= 0) continue;
+        g.fillStyle = YARNS[chartAt(x, y)]!.hex;
+        g.globalAlpha = 0.28;
+        g.fillRect(ox + x * s + 1, oy + y * s + 1, s - 2, s - 2);
+        g.globalAlpha = 0.5;
+        g.beginPath();
+        g.arc(ox + (x + 0.5) * s, oy + (y + 0.5) * s, s * 0.12, 0, Math.PI * 2);
+        g.fill();
+      }
+    }
+    g.globalAlpha = 1;
+  }
+  for (let y = 0; y < H; y++) {
+    for (let x = 0; x < W; x++) {
+      const i = y * W + x;
+      const c = knitted[i]!;
+      if (c >= 0) drawStitch(g, i, c, ox, oy, s);
+    }
+  }
+}
+
+function drawNeedle(x1: number, y1: number, x2: number, y2: number, s: number): void {
+  // x1,y1 is the knob, x2,y2 the point.
+  ctx.lineCap = 'round';
+  ctx.strokeStyle = '#7d5326';
+  ctx.lineWidth = s * 0.34;
+  ctx.beginPath();
+  ctx.moveTo(x1, y1);
+  ctx.lineTo(x2, y2);
+  ctx.stroke();
+  ctx.strokeStyle = '#e2b977';
+  ctx.lineWidth = s * 0.22;
+  ctx.stroke();
+  ctx.fillStyle = '#d1162f';
+  ctx.beginPath();
+  ctx.arc(x1, y1, s * 0.42, 0, Math.PI * 2);
+  ctx.fill();
+}
+
+function frame(now: number): void {
+  // Speed: stitches in the last 1.5 seconds. The music follows it.
+  stitchTimes = stitchTimes.filter((t) => now - t < 1500);
+  const sps = stitchTimes.length / 1.5;
+  const target = done() ? 1 : 0.45 + Math.min(sps / 6, 1) * 0.8;
+  music.rate += (target - music.rate) * (target > music.rate ? 0.08 : 0.025);
+  if (started && !done() && document.visibilityState === 'visible') elapsed += Math.min(100, now - lastFrame);
+  lastFrame = now;
+
+  const rect = knitArea.getBoundingClientRect();
+  ctx.clearRect(0, 0, rect.width, rect.height);
+  const s = cellSize;
+  drawSweater(ctx, originX, originY, s, true);
+
+  const idx = ORDER[pos];
+  if (idx !== undefined && started) {
+    const x = idx % W;
+    const y = rowOf(idx);
+    const cx = originX + (x + 0.5) * s;
+    const cy = originY + (y + 0.5) * s;
+    // The yarn, trailing off to the basket.
+    ctx.strokeStyle = YARNS[yarn]!.hex;
+    ctx.lineWidth = Math.max(2, s * 0.18);
+    ctx.lineCap = 'round';
+    ctx.beginPath();
+    ctx.moveTo(cx, cy);
+    ctx.bezierCurveTo(cx, cy + s * 4, rect.width - 40, rect.height - 120, rect.width + 10, rect.height - 20);
+    ctx.stroke();
+    // The current stitch.
+    // The current stitch: ringed in the yarn it wants, flashing red if you hold the wrong one.
+    const want = chartAt(x, y);
+    const pulse = 0.5 + 0.5 * Math.sin(now / 160);
+    ctx.lineWidth = Math.max(2, s * 0.14);
+    ctx.strokeStyle = want === yarn ? '#fff' : pulse > 0.5 ? '#ff2a2a' : '#fff';
+    ctx.strokeRect(originX + x * s - 2, originY + y * s - 2, s + 4, s + 4);
+    ctx.fillStyle = YARNS[want]!.hex;
+    ctx.globalAlpha = 0.6 + pulse * 0.4;
+    ctx.fillRect(originX + x * s + 1, originY + y * s + 1, s - 2, s - 2);
+    ctx.globalAlpha = 1;
+    // Two crossed needles that jump on every stitch.
+    const bounce = Math.max(0, 1 - (now - lastStitchAt) / 120) * s * 0.35;
+    const len = s * 9;
+    drawNeedle(cx - len, cy + s * 1.4 + bounce, cx + s * 0.6, cy - s * 0.5 - bounce, s);
+    drawNeedle(cx + len, cy + s * 1.4 - bounce, cx - s * 0.6, cy - s * 0.5 + bounce, s);
+  }
+
+  // A flash across the row just finished.
+  const since = now - rowFlash;
+  if (since < 500 && idx !== undefined) {
+    const y = rowOf(idx) + 1;
+    ctx.fillStyle = `rgba(255,240,180,${0.5 * (1 - since / 500)})`;
+    ctx.fillRect(originX, originY + y * s, W * s, s);
+  }
+
+  // Tempo meter.
+  const r = music.rate;
+  $('tempo-bar').style.width = `${Math.round(((r - 0.45) / 0.8) * 100)}%`;
+  $('tempo-word').textContent =
+    !started ? 'waiting' : r < 0.55 ? 'sagging' : r < 0.8 ? 'dragging' : r < 1.05 ? 'jolly' : 'unbearably jolly';
+  $('s-time').textContent = fmtTime(elapsed);
+
+  requestAnimationFrame(frame);
+}
+let lastFrame = performance.now();
+
+// ---- Download ------------------------------------------------------------------------------------------------------
+
+function download(): void {
+  const s = 24;
+  const m = 40;
+  const out = document.createElement('canvas');
+  out.width = W * s + m * 2;
+  out.height = H * s + m * 2 + 50;
+  const g = out.getContext('2d');
+  if (g === null) return;
+  g.fillStyle = '#3a0d12';
+  g.fillRect(0, 0, out.width, out.height);
+  drawSweater(g, m, m, s, false);
+  g.fillStyle = '#f4efe2';
+  g.font = '700 22px "Cooper Black", "Arial Rounded MT Bold", Georgia, serif';
+  g.textAlign = 'center';
+  g.fillText(`Hand-knitted, ${TOTAL} stitches, ${mistakes} in the wrong yarn. ${verdict()}`, out.width / 2, out.height - 32);
+  out.toBlob((blob) => {
+    if (blob === null) return;
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = 'my-ugly-sweater.png';
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+  });
+}
+
+// ---- Go ------------------------------------------------------------------------------------------------------------
+
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'hidden') save();
+});
+
+load();
+resize();
+updatePanel();
+if (done()) {
+  started = true;
+  finish();
+} else {
+  showStart();
+}
+requestAnimationFrame(frame);
